@@ -1,0 +1,317 @@
+
+# ----------------------------- Utilities ---------------------------------- #
+
+def pastelize_cmap(base_cmap: str = "viridis", strength: float = 0.6):
+    """
+    Return a 'pastelized' version of a matplotlib colormap by blending with white.
+    strength in [0,1]: 0 -> original cmap, 1 -> very light.
+    """
+    base = cm.get_cmap(base_cmap)
+    colors = base(np.linspace(0, 1, 256))
+    white = np.ones_like(colors)
+    mixed = (1 - strength) * colors + strength * white
+    mixed[:, 3] = colors[:, 3]  # keep original alpha
+    return mcolors.ListedColormap(mixed)
+
+
+def safe_stem(path: str) -> str:
+    """Create a safe filename stem from a path."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)
+    return stem or "go_network"
+
+
+def ensure_cols(df: pd.DataFrame, required):
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Input is missing required columns: {missing}")
+
+
+# ---------------------------- Data Loading -------------------------------- #
+
+def load_go_table(xlsx_path: str) -> pd.DataFrame:
+    """
+    Load GO enrichment results. Expected columns:
+      - term_id
+      - term_name
+      - adjusted_p_value
+      - intersections  (comma-separated genes)
+    """
+    df = pd.read_excel(xlsx_path, engine="openpyxl")
+    ensure_cols(df, ["term_id", "term_name", "adjusted_p_value", "intersections"])
+
+    # clean intersections: remove whitespace, split by comma; handle NaNs gracefully
+    cleaned = (
+        df["intersections"]
+        .fillna("")
+        .astype(str)
+        .str.replace(r"\s+", "", regex=True)
+        .str.strip(",")
+        .str.split(",")
+    )
+    df = df.copy()
+    df["GeneSet"] = cleaned.apply(lambda lst: [g for g in lst if g])  # drop empty strings
+
+    return df
+
+
+# ------------------------- Similarity Computation -------------------------- #
+
+def jaccard_similarity_matrix(gene_sets: list[list[str]]) -> np.ndarray:
+    """
+    Compute pairwise Jaccard similarity for a list of gene sets.
+    Returns an (n_terms x n_terms) symmetric matrix.
+    """
+    n = len(gene_sets)
+    sim = np.zeros((n, n), dtype=float)
+    sets = [set(gs) for gs in gene_sets]
+
+    for i, j in combinations(range(n), 2):
+        inter = len(sets[i] & sets[j])
+        union = len(sets[i] | sets[j])
+        val = inter / union if union > 0 else 0.0
+        sim[i, j] = sim[j, i] = val
+
+    # diagonal can be 1.0 if desired; leaving as 0.0 avoids self-edges
+    return sim
+
+
+# ------------------------------ Graph Build -------------------------------- #
+
+def build_graph(df: pd.DataFrame, sim: np.ndarray, threshold: float) -> nx.Graph:
+    """
+    Build a NetworkX graph from terms and a similarity matrix.
+    - Node size: -log10(adjusted_p_value)
+    - Edge weight: Jaccard similarity (>= threshold)
+    """
+    terms = df["term_id"].tolist()
+    labels = df["term_name"].tolist()
+    pvals = df["adjusted_p_value"].astype(float).tolist()
+
+    G = nx.Graph()
+    for term, label, p in zip(terms, labels, pvals):
+        size = -np.log10(p) if p > 0 else 0.0
+        G.add_node(term, label=label, pval=p, size=size)
+
+    n = len(terms)
+    for i in range(n):
+        for j in range(i + 1, n):
+            w = sim[i, j]
+            if w >= threshold and w > 0:
+                G.add_edge(terms[i], terms[j], weight=w)
+
+    return G
+
+
+# ----------------------------- Visualization ------------------------------- #
+
+def draw_full_network(
+    G: nx.Graph,
+    out_pdf: str,
+    out_png: str | None = None,
+    seed: int = 42,
+    layout_k: float = 1.5,
+    iterations: int = 100,
+    colormap: str = "viridis",
+):
+    """Draw and save the full GO network."""
+    if G.number_of_nodes() == 0:
+        raise ValueError("Graph is empty; nothing to draw.")
+
+    pos = nx.spring_layout(G, seed=seed, k=layout_k, iterations=iterations)
+
+    node_sizes = np.array([G.nodes[n]["size"] for n in G]) * 200.0
+    node_colors = node_sizes / 200.0  # same magnitude as size, for coloring
+
+    fig = plt.figure(figsize=(16, 12))
+    ax = fig.add_axes([0.05, 0.05, 0.9, 0.9])
+
+    nx.draw_networkx_edges(G, pos, ax=ax, alpha=0.4)
+    nodes = nx.draw_networkx_nodes(
+        G, pos, ax=ax,
+        node_size=node_sizes,
+        node_color=node_colors,
+        cmap=cm.get_cmap(colormap),
+        alpha=0.9
+    )
+    labels = {n: G.nodes[n]["label"] for n in G}
+    nx.draw_networkx_labels(G, pos, labels=labels, font_size=8, ax=ax)
+
+    ax.set_title("GO Enrichment Network", fontsize=14)
+    ax.axis("off")
+
+    # add a colorbar for node colors (based on -log10 p-value)
+    sm = cm.ScalarMappable(
+        cmap=cm.get_cmap(colormap),
+        norm=mcolors.Normalize(vmin=float(node_colors.min()), vmax=float(node_colors.max()) if len(node_colors) else 1.0)
+    )
+    sm.set_array([])
+    cbar_ax = fig.add_axes([0.35, 0.03, 0.3, 0.02])
+    cbar = fig.colorbar(sm, cax=cbar_ax, orientation="horizontal")
+    cbar.set_label("-log10(adjusted p-value)", fontsize=10)
+
+    fig.savefig(out_pdf, format="pdf", bbox_inches="tight")
+    if out_png:
+        fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def draw_topn_network(
+    G: nx.Graph,
+    df: pd.DataFrame,
+    out_pdf: str,
+    out_png: str | None = None,
+    top_n: int = 20,
+    seed: int = 42,
+    layout_k: float = 1.5,
+    colormap: str = "viridis",
+    pastel_strength: float = 0.6,
+    edge_width_min: float = 0.5,
+    edge_width_max: float = 4.0,
+):
+    """Draw and save the Top-N GO subnetwork."""
+    # Pick top N by adjusted p-value ascending
+    top_terms = set(df.sort_values("adjusted_p_value").head(top_n)["term_id"])
+    G_sub = G.subgraph(top_terms).copy()
+
+    if G_sub.number_of_nodes() == 0:
+        raise ValueError("Top-N subgraph is empty; nothing to draw.")
+
+    pos = nx.spring_layout(G_sub, seed=seed, k=layout_k)
+
+    node_sizes = np.array([G_sub.nodes[n]["size"] for n in G_sub]) * 200.0
+    node_vals = np.array([G_sub.nodes[n]["size"] for n in G_sub])  # for color mapping
+
+    # pastelize colors to taste
+    cmap = pastelize_cmap(colormap, strength=pastel_strength)
+    norm = mcolors.Normalize(vmin=float(node_vals.min()), vmax=float(node_vals.max()) if len(node_vals) else 1.0)
+    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+
+    fig = plt.figure(figsize=(16, 14))
+    ax = fig.add_axes([0.05, 0.1, 0.9, 0.85])
+
+    # edge widths scaled by similarity (weight)
+    if G_sub.number_of_edges() > 0:
+        weights = np.array([G_sub[u][v]["weight"] for u, v in G_sub.edges()])
+        if len(weights):
+            w_min, w_max = float(weights.min()), float(weights.max())
+            if w_max > w_min:
+                widths = edge_width_min + (edge_width_max - edge_width_min) * (weights - w_min) / (w_max - w_min)
+            else:
+                widths = np.full_like(weights, (edge_width_min + edge_width_max) / 2.0)
+        else:
+            widths = None
+        nx.draw_networkx_edges(G_sub, pos, ax=ax, width=widths, alpha=0.3)
+    else:
+        nx.draw_networkx_edges(G_sub, pos, ax=ax, alpha=0.3)
+
+    # then drraw nodes
+    nx.draw_networkx_nodes(
+        G_sub, pos, ax=ax,
+        node_size=node_sizes,
+        node_color=node_vals,
+        cmap=cmap,
+        norm=norm,
+        alpha=0.5
+    )
+
+    # labels (with slight offset)
+    for node, (x, y) in pos.items():
+        label = G_sub.nodes[node]["label"]
+        ax.text(x + 0.03, y + 0.03, label, fontsize=10)
+
+    ax.set_title("GO Enrichment Network — Top-N Terms", fontsize=14)
+    ax.axis("off")
+
+    # colorbar (horizontal)
+    cbar_ax = fig.add_axes([0.70, 0.06, 0.25, 0.02])
+    cbar = fig.colorbar(sm, cax=cbar_ax, orientation="horizontal")
+    cbar.set_label("-log10(adjusted p-value)", fontsize=10)
+    for patch in cbar.ax.collections:
+        patch.set_alpha(0.5)
+
+    # similarity legend (edge thickness)
+    legend_ax = fig.add_axes([0.58, 0.03, 0.10, 0.05])
+    legend_ax.axis("off")
+    example_vals = [0.5, 0.75, 1.0]
+    ex_w = []
+    for v in example_vals:
+        if edge_width_max > edge_width_min:
+            ex_w.append(edge_width_min + (edge_width_max - edge_width_min) * (v - example_vals[0]) / (example_vals[-1] - example_vals[0]))
+        else:
+            ex_w.append(edge_width_min)
+    for i, (sim, w) in enumerate(zip(example_vals, ex_w)):
+        legend_ax.plot([0, 1], [i, i], color="gray", linewidth=w)
+        legend_ax.text(1.05, i, f"{sim:.2f}", va="center", fontsize=9)
+    legend_ax.text(0, len(example_vals) + 0.2, "Edge Similarity", fontsize=10)
+
+    fig.savefig(out_pdf, format="pdf", bbox_inches="tight")
+    if out_png:
+        fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ------------------------------ Main -------------------------------------- #
+
+def main():
+    parser = argparse.ArgumentParser(description="GO Enrichment Network Visualization (Generic)")
+    parser.add_argument("--input", required=True, help="Path to GO enrichment Excel file (.xlsx)")
+    parser.add_argument("--outdir", default="go_network_outputs", help="Output directory (will be created if missing)")
+    parser.add_argument("--threshold", type=float, default=0.25, help="Jaccard similarity threshold for edges")
+    parser.add_argument("--top_n", type=int, default=20, help="Number of most significant terms for Top-N subgraph")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for layout")
+    parser.add_argument("--layout_k", type=float, default=1.5, help="Layout repulsion parameter (spring_layout k)")
+    parser.add_argument("--iterations", type=int, default=100, help="Iterations for spring_layout (full graph)")
+    parser.add_argument("--colormap", default="viridis", help="Matplotlib colormap name")
+    parser.add_argument("--save_png", action="store_true", help="Also save PNG copies of the figures")
+    args = parser.parse_args()
+
+    os.makedirs(args.outdir, exist_ok=True)
+    stem = safe_stem(args.input)
+
+    # load and prepare data
+    df = load_go_table(args.input)
+
+    # compute Jaccard similarity
+    sim = jaccard_similarity_matrix(df["GeneSet"].tolist())
+
+    # build graph and draw
+    G = build_graph(df, sim, threshold=args.threshold)
+
+    full_pdf = os.path.join(args.outdir, f"{stem}_network_full.pdf")
+    full_png = os.path.join(args.outdir, f"{stem}_network_full.png") if args.save_png else None
+    draw_full_network(
+        G,
+        out_pdf=full_pdf,
+        out_png=full_png,
+        seed=args.seed,
+        layout_k=args.layout_k,
+        iterations=args.iterations,
+        colormap=args.colormap,
+    )
+
+    top_pdf = os.path.join(args.outdir, f"{stem}_network_top{args.top_n}.pdf")
+    top_png = os.path.join(args.outdir, f"{stem}_network_top{args.top_n}.png") if args.save_png else None
+    draw_topn_network(
+        G,
+        df,
+        out_pdf=top_pdf,
+        out_png=top_png,
+        top_n=args.top_n,
+        seed=args.seed,
+        layout_k=args.layout_k,
+        colormap=args.colormap,
+        pastel_strength=0.6,
+    )
+
+    print(f"Saved: {full_pdf}")
+    if full_png:
+        print(f"Saved: {full_png}")
+    print(f"Saved: {top_pdf}")
+    if top_png:
+        print(f"Saved: {top_png}")
+
+
+if __name__ == "__main__":
+    main()
